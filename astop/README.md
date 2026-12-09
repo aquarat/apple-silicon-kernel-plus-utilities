@@ -1,10 +1,11 @@
 # astop (apple-silicon-top)
 
 A terminal dashboard for Apple Silicon Macs running Linux (Asahi), in the spirit of macOS's
-`mactop`. It shows, every second:
+`mactop`. It shows, every second, in bordered panels (two columns on terminals 100 columns wide
+or more):
 
 - **CPU**: load and frequency per cluster (E and P cores, from the cpufreq policies: current MHz
-  and the average over the interval) and per-core bars.
+  and the average over the interval) and per-core gauges.
 - **ANE**: Neural Engine busy % and jobs/s from the driver's `ane_stats` counters, its runtime-PM
   state, and the processes using it, from DRM fdinfo.
 - **GPU**: utilisation per engine from the standard `drm-engine-*` fdinfo keys. Until the `asahi`
@@ -13,138 +14,123 @@ A terminal dashboard for Apple Silicon Macs running Linux (Asahi), in the spirit
 - **Temperatures, fans, voltages and currents** from the SMC and other labelled hwmon sensors.
 - **Memory**: used/available, swap, zram and zswap, and pressure stall information (PSI).
 - **Network and disk** throughput of the physical interfaces and whole disks.
-- **History**: sparklines of CPU, GPU, ANE and system power over the last minute or two.
-- **Top processes**: PID, user, command, CPU %, RSS, and GPU % and ANE % from fdinfo, sortable.
+- **History**: sparklines of CPU, GPU, ANE and system power inside their panels.
+- **Top processes**: PID, user, command, CPU %, RSS, and GPU % and ANE % from fdinfo, sortable,
+  full-width below the panels.
+
+Colour carries meaning: labels are dim, values bright, and load, busy %, memory, pressure and
+temperatures turn green, yellow or red at fixed thresholds. An idle ANE or GPU panel is dim; a
+busy one gets a coloured title and border. On short terminals the least useful panels condense
+or go first, so even 80x24 shows CPU, ANE/GPU, power, memory and the top processes.
 
 It is one Python 3 file using only the standard library (curses), needs no root for the default
 view, and uses under 1 % of one core at a 1 s refresh.
 
 ## Screenshots (text)
 
-MacBook Pro 14" M1 Pro serving Immich machine learning on the Neural Engine, run as root so the
-ANE worker (a root service) shows in the process table, sorted by ANE:
+A 120x40 terminal on a MacBook Pro 14" M1 Pro serving machine learning on the Neural Engine. In
+colour, the busy ANE panel has a green title and border, idle panels are dim, and values turn
+yellow or red at their thresholds. (The ANE row and its history are samples recorded on the same
+machine earlier that day; process names are replaced with `process-one`, `process-two`, ... and
+user names with `user`.)
 
 ```
-apple-silicon-top  Apple MacBook Pro (14-inch, M1 Pro, 2021)  7.3.7-900.asahiwip.plus3.fc44.aarch64+
-
-CPU      16%   load 0.87 1.72 1.88
- E   0-1     43% ▕████████████▊                 ▏  2064 MHz  (avg 1501, max 2064)
- P0  2-4      8% ▕██▌                           ▏  1524 MHz  (avg 973, max 3036)
- P1  5-7      7% ▕██                            ▏  2904 MHz  (avg 1074, max 3036)
-cores   0 ██▌···  43%  1 ██▋···  43%  2 ▋·····  11%  3 ▌·····   7%  4 ▍·····   6%  5 ▍·····   5%
-        6 ▌·····   8%  7 ▍·····   7%
-
-ANE      13% ▕████                          ▏    19 jobs/s  active  npu@285c04000
- users 2760470 process-one 14% 2.19 GiB
-GPU    asahi: utilisation not reported by driver  (11 open clients)
-
-POWER  Total System 6.10 W  AC Input 7.88 W  3.8 V Rail 3.64 W  Heatpipe 4.60 W
-BATT   49%  Not charging  0.00 W  AC online
-TEMP   nvme Composite 38.9°C  macsmc_battery 37.6°C  NAND Flash 40.0°C  Battery Hotspot 37.6°C
-       Charge Regulator 41.0°C  WiFi/BT Module 43.1°C
-FANS   Fan 1 2321 rpm  Fan 2 2513 rpm
-ELEC   AC Input Current 0.40 A  Charger Input Voltage 19.60 V  Battery Voltage 11.49 V
-
-MEM      69% ▕████████████████████▊         ▏ used 10.51 GiB / 15.22 GiB  avail 4.71 GiB
-SWAP   swap 1.25 GiB / 8.00 GiB  zswap 133 MiB in 46 MiB
-PSI10  cpu some 17.85%   memory some 0.00% full 0.00%   io some 0.00% full 0.00%
-IO     net rx 742.9 kB/s  tx 22.8 kB/s    disk read 0 B/s  write 3.6 MB/s
-
-PROCS  364 processes, sorted by ANE
-    PID USER      COMMAND              CPU%       RSS  GPU%  ANE%
-2760470 root      process-one          61.2  2.43 GiB          14
-2857235 root      process-two           5.0   135 MiB   n/a
-1497873 root      process-two           5.0   135 MiB   n/a
-2731585 root      process-two           3.6   147 MiB   n/a
-   1212 user      process-three         3.3   253 MiB
-2731612 root      process-two           3.3   147 MiB   n/a
-
-astop 2.28% cpu, 24 MiB  fdinfo: all processes (root)
+astop  Apple MacBook Pro (14-inch, M1 Pro, 2021)  7.3.7-900.asahiwip.plus3.fc44.aarch64+16k  14:54:30  1.0s
+╭─ CPU  23%  load 2.24 2.30 2.15 ──────────────────────────╮╭─ ANE  35%  48 jobs/s ────────────────────────────────────╮
+│ E  0-1   ███████··············  34%   600 MHz  avg  993  ││ busy ███████·············  35%     48 jobs/s  active     │
+│ P0 2-4   ███▍·················  16%  2676 MHz  avg 1463  ││ hist                                                     │
+│ P1 5-7   ████▉················  23%  3036 MHz  avg 1784  ││                    ▅▅▅▄▅▅▅▅▅ ▃▅▅▅▅▅▁        ▃▅▅▅▅▅▅▅▅ ▂▆ │
+│  0 █▉··· 38%   1 █▌··· 29%   2 ▌···· 11%   3 ▊···· 15%   │╰──────────────────────────────────────────────────────────╯
+│  4 █···· 21%   5 ▌···· 10%   6 ▉···· 17%   7 ██▏·· 42%   │╭─ GPU ────────────────────────────────────────────────────╮
+│ hist                                                     ││ asahi: utilisation not reported by driver                │
+│      ▃▂▃▂▄▂▄▃▂▄▂▄▃▃▄▂▄▂▃▄▂▄▂▄▄▂▄▂▄▂▄▄▂▄▂▄▂▃▄▂▄▂▄▃▂▄▂▄▂▃▄ ││ (3 open clients)                                         │
+╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
+╭─ Memory  62% used ───────────────────────────────────────╮╭─ Power  20.3 W total system ─────────────────────────────╮
+│ used ██████████████▊·········  62%  9.4 GiB / 15.2 GiB   ││ Total System        20.30 W  AC Input            22.37 W │
+│ avail 5.8 GiB  swap 1.3 GiB / 8.0 GiB                    ││ 3.8 V Rail           5.80 W  Heatpipe            19.13 W │
+│ zswap 140 MiB in 47 MiB                                  ││ battery 49%  Not charging  0.00 W  AC online             │
+│ PSI  cpu 9.63  mem 0.00/0.00  io 0.00/0.00               ││ hist ▅▁▆▁▃▄▁▇ ▄▃▂▆ ▇▁▄▄▂▆ ▇ ▅▃▂▇ ▆▁▃▅▂▇ ▅▂▃ min   9.7 W  │
+╰──────────────────────────────────────────────────────────╯│      █████████████▇████████▇████▇██████▇███ max  26.0 W  │
+╭─ Network / Disk ─────────────────────────────────────────╮╰──────────────────────────────────────────────────────────╯
+│ net   rx  582.7 kB/s   tx   30.8 kB/s                    │╭─ Sensors  max 52°C ──────────────────────────────────────╮
+│ disk  rd   12.6 MB/s   wr       0 B/s                    ││ nvme Composite       44.9°C  macsmc_battery       40.6°C │
+│                                                          ││ NAND Flash           45.4°C  Battery Hotspot      40.6°C │
+│                                                          ││ Charge Regulator     51.2°C  WiFi/BT Module       52.3°C │
+│                                                          ││ Fan 1              4545 rpm  Fan 2              4869 rpm │
+│                                                          ││ AC Input Current     1.15 A  Charger Input Vol   19.46 V │
+│                                                          ││ Battery Voltage     11.49 V                              │
+╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
+╭─ Processes  367 · sorted by CPU · GPU/ANE: own processes only ───────────────────────────────────────────────────────╮
+│     PID │ USER      │ COMMAND                                                   │   CPU% │       RSS │  GPU% │  ANE% │
+│ ────────┼───────────┼───────────────────────────────────────────────────────────┼────────┼───────────┼───────┼────── │
+│ 2857235 │ root      │ process-one                                               │    6.6 │   135 MiB │       │       │
+│ 2755627 │ user      │ process-two                                               │    6.6 │  1.85 GiB │   n/a │       │
+│ 2731585 │ root      │ process-one                                               │    5.4 │   148 MiB │       │       │
+│ 1497873 │ root      │ process-one                                               │    5.2 │   135 MiB │       │       │
+│ 2731612 │ root      │ process-one                                               │    3.8 │   147 MiB │       │       │
+│    1950 │ root      │ process-three                                             │    2.6 │    23 MiB │       │       │
+│    1959 │ root      │ process-four                                              │    2.2 │  1.41 GiB │       │       │
+│  678798 │ user      │ process-five                                              │    2.0 │     9 MiB │       │       │
+│  678982 │ root      │ process-six                                               │    2.0 │     9 MiB │       │       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+fdinfo: own processes only (339 others need root)
+q quit   +/- interval 1.0s   c cpu   m mem   g gpu   a ane   p pid   k cores
 ```
 
-(Process names are replaced with `process-one`, `process-two`, ... and personal and service
-user names with `user`/`svc` in these samples.) `n/a` in the GPU column: the
-process has the GPU open, but the driver does not report usage yet.
-The footer's CPU figure is for the last interval (`--once` includes start-up); averages are
-under "Overhead". The interactive view adds a `HIST` block of sparklines and a key line.
+`n/a` in the GPU column: the process has the GPU open, but the driver does not report usage yet.
+Run as root, the ANE's own client (a root service there) shows in the process table with its
+ANE %.
 
-MacBook Pro 14" M1 Max on a stock 7.1 kernel (no ANE node in its device tree), as a normal user:
-
-```
-apple-silicon-top  Apple MacBook Pro (14-inch, M1 Max, 2021)  7.1.13-401.asahi.vmapple2.fc44.aarch64
-
-CPU       0%   load 0.39 0.23 0.14
- E   0-1      1% ▕▎                             ▏   600 MHz  (avg 600, max 2064)
- P0  2-5      0% ▕▏                             ▏  1752 MHz  (avg 777, max 3036)
- P1  6-9      0% ▕                              ▏   600 MHz  (avg 600, max 3036)
-cores   0 ▏·····   1%  1 ······   0%  2 ······   1%  3 ······   0%  4 ······   0%  5 ······   0%
-        6 ······   0%  7 ······   0%  8 ······   0%  9 ······   0%
-
-ANE    no Neural Engine in the device tree
-GPU    asahi: utilisation not reported by driver  (17 open clients)
-
-POWER  Total System 6.17 W  AC Input 5.62 W  3.8 V Rail 3.46 W  Heatpipe 3.45 W
-BATT   90%  Not charging  0.00 W  AC online
-TEMP   nvme Composite 38.9°C  NAND Flash 41.0°C  Battery Hotspot 38.3°C  Charge Regulator 52.5°C
-       WiFi/BT Module 56.3°C  macsmc_battery 38.3°C
-FANS   Fan 1 4422 rpm  Fan 2 4756 rpm
-ELEC   AC Input Current 0.28 A  Charger Input Voltage 19.74 V  Battery Voltage 12.54 V
-
-MEM      20% ▕█████▉                        ▏ used 6.11 GiB / 30.88 GiB  avail 24.78 GiB
-SWAP   swap 0 B / 20.00 GiB  zram0 16 KiB in 48 KiB
-PSI10  cpu some 0.44%   memory some 0.00% full 0.00%   io some 0.00% full 0.00%
-IO     net rx 985 B/s  tx 130 B/s    disk read 0 B/s  write 0 B/s
-
-PROCS  330 processes, sorted by CPU
-    PID USER      COMMAND              CPU%       RSS  GPU%  ANE%
-   3287 user      process-one           2.0    87 MiB
-   2230 root      process-two           1.0    49 MiB
-    721 svc       process-three         0.5     6 MiB
-    722 root      [process-four]        0.5         -
-   1519 user      process-five          0.5   613 MiB   n/a
-      1 root      process-six           0.0    27 MiB
-      2 root      [process-seven]       0.0         -
-      3 root      [process-eight]       0.0         -
-
-astop 2.90% cpu, 87 MiB  fdinfo: own processes only (266 others need root)
-```
-
-Mac Studio M1 Max (no ANE in its device tree, no battery), with `--no-procs`:
+The same moment on an 80x24 terminal: one column, Sensors, Network / Disk, the per-core gauges
+and the sparklines condensed away, ANE and GPU sharing a panel, Power and Memory sharing one:
 
 ```
-apple-silicon-top  Apple Mac Studio (M1 Max, 2022)  7.3.4-900.asahiwip.plus5.fc44.aarch64+16k  13:56
-
-CPU       3%   load 0.10 0.26 1.38
- E   0-1     11% ▕███▍                          ▏  1332 MHz  (avg 691, max 2064)
- P0  2-5      1% ▕▎                             ▏  2676 MHz  (avg 861, max 3036)
- P1  6-9      1% ▕▌                             ▏   828 MHz  (avg 812, max 3036)
-cores   0 ▉·····  14%  1 ▌·····   9%  2 ······   1%  3 ▏·····   2%  4 ······   0%  5 ······   0%
-        6 ······   0%  7 ▎·····   3%  8 ······   0%  9 ▏·····   2%
-
-ANE    no Neural Engine in the device tree
-GPU    asahi: utilisation not reported by driver  (2 open clients)
-
-POWER  Total System 15.66 W  AC Input 14.46 W  3.8 V Rail 10.58 W
-TEMP   nvme Composite 38.9°C  NAND Flash 41.0°C  end0 PHY 69.0°C  end0 MAC 69.0°C
-FANS   Fan 1 1322 rpm  Fan 2 1330 rpm
-ELEC   AC Input Current 1.18 A  AC Input Voltage 12.19 V
-
-MEM      63% ▕███████████████████           ▏ used 39.80 GiB / 62.76 GiB  avail 22.95 GiB
-SWAP   swap 3.45 GiB / 24.00 GiB  zram0 3.08 GiB in 2.41 GiB
-PSI10  cpu some 1.93%   memory some 0.00% full 0.00%   io some 0.00% full 0.00%
-IO     net rx 356.9 kB/s  tx 432.6 kB/s    disk read 0 B/s  write 0 B/s
+astop  Apple MacBook Pro (14-inch, M1 Pro, 2021)  7.3.7-900.asahiwip.plus3.fc44.
+╭─ CPU  23%  load 2.24 2.30 2.15 ──────────────────────────────────────────────╮
+│ E  0-1   █████████████▊···························  34%   600 MHz  avg  993  │
+│ P0 2-4   ██████▌··································  16%  2676 MHz  avg 1463  │
+│ P1 5-7   █████████▌·······························  23%  3036 MHz  avg 1784  │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ ANE / GPU ──────────────────────────────────────────────────────────────────╮
+│ ANE ████████████▋·······················  35%     48 jobs/s  active          │
+│ GPU asahi: utilisation not reported by driver  (3 open clients)              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Power / Memory  20.3 W total system  62% used ──────────────────────────────╮
+│ Total System                  20.30 W  AC Input                      22.37 W │
+│ used ███████████████████████████▏················  62%  9.4 GiB / 15.2 GiB   │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Processes  367 · sorted by CPU · GPU/ANE: own processes only ───────────────╮
+│     PID │ USER      │ COMMAND           │   CPU% │       RSS │  GPU% │  ANE% │
+│ ────────┼───────────┼───────────────────┼────────┼───────────┼───────┼────── │
+│ 2857235 │ root      │ process-one       │    6.6 │   135 MiB │       │       │
+│ 2755627 │ user      │ process-two       │    6.6 │  1.85 GiB │   n/a │       │
+│ 2731585 │ root      │ process-one       │    5.4 │   148 MiB │       │       │
+│ 1497873 │ root      │ process-one       │    5.2 │   135 MiB │       │       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+fdinfo: own processes only (339 others need root)
+q quit   +/- interval 1.0s   c cpu   m mem   g gpu   a ane   p pid   k cores
 ```
 
-The GPU row and GPU column once the `asahi` driver prints `drm-engine-vertex`,
-`drm-engine-fragment` and `drm-engine-compute` (rendered from a synthetic fdinfo tree in that
-format, sorted by GPU):
+The GPU panel once the `asahi` driver prints `drm-engine-vertex`, `drm-engine-fragment` and
+`drm-engine-compute` (rendered from a synthetic fdinfo tree in that format, sorted by GPU):
 
 ```
-GPU    compute 52%  fragment 41%  vertex 18%   (3 clients, own processes)
-    PID USER      COMMAND              CPU%       RSS  GPU%  ANE%
-   4200 user      process-one          50.0  1.37 GiB    52
-   4100 user      process-two          10.0   312 MiB    41
+╭─ GPU  52% ───────────────────────────────────────────────────────────────────╮
+│ compute  ████████████████████████████████▎·····························  52% │
+│ fragment █████████████████████████▍····································  41% │
+│ vertex   ███████████▏··················································  18% │
+│ hist                                                                         │
+│                                     ████████████████████████████████████████ │
+│ 2 clients (own processes)                                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Processes  2 · sorted by GPU · GPU/ANE: own processes only ─────────────────╮
+│     PID │ USER      │ COMMAND           │   CPU% │       RSS │  GPU% │  ANE% │
+│    4200 │ user      │ process-one       │   50.0 │  1.37 GiB │    52 │       │
+│    4100 │ user      │ process-two       │   10.0 │   312 MiB │    41 │       │
 ```
+
+`--once` and `--count` print the same layout as plain text (`--color` adds ANSI colour); the
+footer's astop CPU figure is for the last interval, and `--once` includes start-up.
 
 ## Running it
 
@@ -154,6 +140,7 @@ python3 astop.py --once          # two samples one interval apart, printed as te
 python3 astop.py --once --json   # the same as one JSON object
 python3 astop.py --json          # one JSON object per interval (or --count N / --duration S)
 python3 astop.py -s mem -p 20 --once   # 20 process rows sorted by memory
+python3 astop.py --once --color --width 120 --height 40   # the screen as ANSI text
 sudo python3 astop.py            # include other users' processes in the GPU/ANE columns
 ```
 
@@ -163,14 +150,27 @@ Remix has it, with curses. It reads only sysfs and procfs and writes nothing, ex
 `--record DIR` (below).
 
 Keys: `q` quit, `+`/`-` refresh interval, `c`/`m`/`g`/`a`/`p` sort the process table by CPU,
-memory, GPU, ANE or PID, `k` show or hide the per-core bars. The process table fills whatever
-height the terminal has left; on short terminals the blank separator lines go first.
+memory, GPU, ANE or PID, `k` show or hide the per-core gauges. The process table fills whatever
+height the terminal has left.
+
+Layout: from 100 columns, two columns (left CPU, Memory, Network / Disk; right ANE, GPU, Power,
+Sensors), below that one column; the process table is always full-width. When the terminal is
+too short for at least three process rows, the panels condense in this order: two-row
+sparklines become one row, Sensors go, then Network / Disk, the per-core gauges, the
+sparklines, the battery row and extra power rows (ANE and GPU then share a panel), the pressure
+row, and finally Power and Memory share one panel.
+
+Colour: only the eight basic colours. With `NO_COLOR` set, or on a monochrome terminal, the
+meaning is carried by bold, dim and reverse video instead. If the locale or the output is not
+UTF-8, boxes, gauges and sparklines are drawn in ASCII (`--ascii` forces it).
 
 Options: `-i/--interval` (default 1 s), `-s/--sort`, `-p/--procs N` (rows for `--once`/`--count`,
-default 10, and `--json`, default 20), `--proc-interval` (process table sweep, default 3 s),
+default 10, and `--json`, default 20), `--proc-interval` (process table sweep, default 5 s),
 `--no-procs`, `--scan-interval` (DRM client rescans, default 20 s), `--no-cores`,
-`--no-hostname`, `--width`, `--ascii`, `--self-stats` (the tool's own CPU time and peak RSS on
-exit). `--help` lists them all.
+`--no-hostname`, `--width` and `--height` (lay out `--once`/`--count` text for a terminal of
+that size), `--color` (ANSI colour in `--once`/`--count` text), `--ascii`, `--self-stats` (the
+tool's own CPU time and peak RSS on exit). `--help` lists them all. `--json` output does not
+depend on any of the layout options.
 
 ## What it counts, and how
 
@@ -253,13 +253,11 @@ pseudo-terminal with sort keys pressed. CPU as % of one core (`time` / self):
 
 | Machine | Mode | Length | CPU % | Peak RSS |
 |---|---|---|---|---|
-| Mac Studio M1 Max, busy (~340 processes, ~65 of them active) | `--json` | 150 s | 0.65 / – | 23 MiB |
-| same | `--count` text | 150 s | 0.63 / – | 23 MiB |
-| same | interactive | 150 s | 0.92 / 0.89 | 22 MiB |
-| MacBook Pro M1 Pro, serving ML and video | `--json` | 180 s | 0.82 / 0.78 | 22 MiB |
-| same | interactive | 150 s | 0.83 / 0.79 | 23 MiB |
-| MacBook Pro M1 Max, idle desktop | `--json` | 180 s | 0.66 / 0.63 | 86 MiB* |
-| same | interactive | 150 s | 0.81 / 0.77 | 89 MiB* |
+| Mac Studio M1 Max, busy (~350 processes, ~65 of them active) | `--json` | 150 s | 0.61 / – | 24 MiB |
+| same | `--count` text, panel layout | 150 s | 0.71 / – | 24 MiB |
+| same | interactive, panel layout | 150 s | 0.93 / 0.89 | 25 MiB |
+| MacBook Pro M1 Pro, serving ML and video | interactive, panel layout | 150 s | 0.67 / 0.63 | 25 MiB |
+| MacBook Pro M1 Max, idle desktop | interactive, panel layout | 150 s | 0.85 / 0.81 | 89 MiB* |
 
 \*Transparent huge pages set to `always` on that machine: a bare `python3 -c pass` already has a
 76 MiB RSS there.
@@ -267,16 +265,18 @@ pseudo-terminal with sort keys pressed. CPU as % of one core (`time` / self):
 At a real 1 s cadence each step costs about ten times what it costs in a tight loop (low clocks,
 cold caches): reading one `/proc/<pid>/stat` costs about 25 µs, listing `/proc` with 1200 PIDs
 about 5 ms. Version 0.1 (no process table) used 0.5-0.7 %; the first process table, which read
-every process every 2 s, took the interactive view to 1.14 %.
+every process every 2 s, took the interactive view to 1.14 %, and the first version of the
+panel layout to 1.06 %. On a busy host the interactive view stays close to the 1 % budget; for
+less, use `--no-procs` or a longer `-i`.
 
 What keeps it low:
 
 - Each refresh reads a few dozen small files with one `read()` each; slow-changing values
   (temperatures, fans, battery, swap) every 5 s, PSI every 2 s.
-- The process table is swept every 3 s. Reading `/proc/<pid>/stat` costs the kernel about 25 µs
+- The process table is swept every 5 s. Reading `/proc/<pid>/stat` costs the kernel about 25 µs
   per process (it sums the times of every thread), so a sweep reads only processes that used CPU
-  at their last read and new ones; idle processes are re-read every 9 s and idle kernel threads
-  every 45 s (a busy host can have a thousand idle kworkers). A skipped process's CPU % at its
+  at their last read and new ones; idle processes are re-read every 20 s and idle kernel threads
+  every 90 s (a busy host can have a thousand idle kworkers). A skipped process's CPU % at its
   next read is the average since its previous read, so the figures stay right.
 - `/proc` is listed at most every 5 s, only when the fork counter in `/proc/stat` moved, and the
   process table and the DRM client search share that listing (listing `/proc` costs a few ms on
@@ -285,8 +285,9 @@ What keeps it low:
   for its first 10 s whenever its open files change; other processes every 20 s if their open
   files changed, and all of them every 5 minutes.
 - The sorted process table is rebuilt only when it was swept or a DRM client reports usage, and
-  only the rows shown are copied. The interactive view rewrites only the screen lines that
-  changed.
+  only the rows shown are copied; its screen lines are reused until the next sweep. The
+  interactive view rewrites only the changed span of each changed line (in a two-column row
+  often only one side), about 100 curses calls per frame instead of 270.
 - For the lowest overhead use `--no-procs` or a longer `-i`.
 
 ## Tests
@@ -328,6 +329,6 @@ publishing it anyway: `grep -r` it for your host name and user name.
   later). Older drivers still show the process holding the ANE open, with `n/a`.
 - `busy_ns` advances when a job completes, so a single job longer than the interval shows up in
   the interval it finishes in.
-- A new process appears in the process table within about 5-8 s; one that was idle and starts
-  working within 9 s (kernel threads 45 s); a long-running process that opens a DRM device on a reused fd number can take up
+- A new process appears in the process table within about 5-10 s; one that was idle and starts
+  working within 20 s (kernel threads 90 s); a long-running process that opens a DRM device on a reused fd number can take up
   to 5 minutes to get its GPU/ANE column.

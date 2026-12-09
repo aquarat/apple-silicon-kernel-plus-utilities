@@ -27,7 +27,7 @@ import signal
 import sys
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA = 1
 
 DRM_DEV_PREFIXES = ("/dev/dri/", "/dev/accel/")
@@ -613,8 +613,8 @@ class ProcTable:
 
     Swept every `interval` seconds, not every refresh. Each sweep reads the
     processes that used CPU at their last read and new ones; idle user
-    processes are read again every `full_every`-th sweep (9 s by default)
-    and idle kernel threads every `kthread_every`-th (45 s; a busy host can
+    processes are read again every `full_every`-th sweep (20 s by default)
+    and idle kernel threads every `kthread_every`-th (90 s; a busy host can
     have hundreds of idle kworkers). A skipped process's CPU % at its next
     read is the average since its previous read, so the figures stay right;
     a process waking up shows within one of those periods.
@@ -622,7 +622,7 @@ class ProcTable:
     CPU % is per core, as in top: a process using two cores shows 200 %.
     """
 
-    def __init__(self, src, interval=2.0, full_every=3, kthread_every=15):
+    def __init__(self, src, interval=5.0, full_every=4, kthread_every=18):
         self.src = src
         self.interval = interval
         self.full_every = full_every
@@ -743,7 +743,7 @@ class Collector:
     """
 
     def __init__(self, source=None, scan_interval=20.0, rediscover_interval=60.0,
-                 slow_interval=5.0, proc_interval=3.0, procs=True):
+                 slow_interval=5.0, proc_interval=5.0, procs=True):
         self.src = source or Source()
         self.scanner = DrmScanner(self.src, rescan_interval=scan_interval, list_interval=5.0)
         self._procs_snap = None
@@ -1449,313 +1449,627 @@ def fmt_mhz(v):
     return "-" if v is None else f"{v:.0f}"
 
 
-def level_style(pct):
+def level_style(pct, lo=50, hi=80):
+    """good / warn / bad by thresholds; dim when there is no value."""
     if pct is None:
         return "dim"
-    if pct >= 80:
+    if pct >= hi:
         return "bad"
-    if pct >= 50:
+    if pct >= lo:
         return "warn"
     return "good"
 
 
-class Lines:
-    def __init__(self, width):
-        self.width = width
-        self.lines = []
-        self.cur = None
+def fmt_gib(n):
+    return "-" if n is None else f"{n / 1024 ** 3:.1f} GiB"
 
-    def new(self):
-        self.cur = []
-        self.lines.append(self.cur)
+
+# ---- panels ---------------------------------------------------------------
+#
+# The screen is a header line, bordered panels (two columns from TWO_COLUMNS
+# wide, one column below), the process table full-width, and a footer. On
+# short terminals LEVELS condense the panels step by step until the process
+# table has room. Styles carry meaning, not colours; the curses UI and the
+# ANSI writer map them (and NO_COLOR / monochrome terminals get attributes
+# only).
+
+TWO_COLUMNS = 100
+BOX_U = {"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "│", "x": "┼"}
+BOX_A = {"tl": "+", "tr": "+", "bl": "+", "br": "+", "h": "-", "v": "|", "x": "+"}
+
+# Condensing steps, least useful first. spark: sparkline rows; psi: memory
+# pressure row; merge: ANE and GPU share one panel; power_rows: rows of
+# power sensors.
+LEVELS = [
+    {"sensors": True, "io": True, "cores": True, "spark": 2, "psi": True, "battery": True,
+     "merge": False, "power_rows": 3},
+    {"sensors": True, "io": True, "cores": True, "spark": 1, "psi": True, "battery": True,
+     "merge": False, "power_rows": 3},
+    {"sensors": False, "io": True, "cores": True, "spark": 1, "psi": True, "battery": True,
+     "merge": False, "power_rows": 3},
+    {"sensors": False, "io": False, "cores": True, "spark": 1, "psi": True, "battery": True,
+     "merge": False, "power_rows": 3},
+    {"sensors": False, "io": False, "cores": False, "spark": 1, "psi": True, "battery": True,
+     "merge": False, "power_rows": 2},
+    {"sensors": False, "io": False, "cores": False, "spark": 0, "psi": True, "battery": False,
+     "merge": True, "power_rows": 1},
+    {"sensors": False, "io": False, "cores": False, "spark": 0, "psi": False, "battery": False,
+     "merge": True, "power_rows": 1},
+    {"sensors": False, "io": False, "cores": False, "spark": 0, "psi": False, "battery": False,
+     "merge": True, "power_rows": 1, "mem_rows": 1, "merge_pm": True},
+]
+MIN_PROC_ROWS = 3
+
+
+def seg_len(segs):
+    return sum(len(t) for t, _ in segs)
+
+
+def fit(segs, w):
+    """Cut or pad a row of segments to exactly w characters."""
+    out, n = [], 0
+    for t, st in segs:
+        if n >= w:
+            break
+        t = t[:w - n]
+        out.append((t, st))
+        n += len(t)
+    if n < w:
+        out.append((" " * (w - n), None))
+    return out
+
+
+def gauge(pct, w, ascii_only=False, lo=50, hi=80):
+    """A bar of w cells: the filled part coloured by level, the rest dotted."""
+    if w <= 0:
+        return []
+    s = bar(pct, w, ascii_only, "·" if not ascii_only else ".")
+    rest = len(s) - len(s.rstrip("·."))
+    st = level_style(pct, lo, hi)
+    return [(s[:w - rest], st), (s[w - rest:], "dim")]
+
+
+def spark_rows(values, w, hi, rows, ascii_only=False, lo=0.0):
+    """One or two rows of sparkline (two rows: 16 levels), scaled lo..hi."""
+    vals = list(values)[-w:]
+    if lo:
+        vals = [None if v is None else max(0.0, v - lo) for v in vals]
+        hi = hi - lo
+    pad = w - len(vals)
+    if rows <= 1:
+        return [" " * pad + sparkline(vals, len(vals), hi, ascii_only)]
+    chars = SPARKS_ASCII if ascii_only else SPARKS
+    top, bot = [], []
+    for v in vals:
+        if v is None:
+            top.append(" ")
+            bot.append(" ")
+            continue
+        lvl = max(0, min(16, int(round(16 * v / hi)))) if hi > 0 else 0
+        top.append(chars[max(0, lvl - 8)])
+        bot.append(chars[min(8, lvl)] if lvl else chars[0])
+    return [" " * pad + "".join(top), " " * pad + "".join(bot)]
+
+
+def temp_style(c):
+    return "bad" if c >= 80 else "warn" if c >= 65 else "value"
+
+
+class Panel:
+    def __init__(self, title, note=None, mood="normal"):
+        self.title = title
+        self.note = note or []
+        self.mood = mood            # "normal", "quiet" (idle) or "active"/"hot" (busy)
+        self.rows = []
+
+    def add(self, *segs):
+        self.rows.append(list(segs))
         return self
 
-    def add(self, text, style=None):
-        if self.cur is None:
-            self.new()
-        cur = self.cur
-        if cur and cur[-1][1] == style:
-            # one segment per run of a style: fewer curses calls per frame
-            cur[-1] = (cur[-1][0] + text, style)
-        else:
-            cur.append((text, style))
-        return self
+    @property
+    def height(self):
+        return len(self.rows) + 2
 
-    def used(self):
-        return sum(len(t) for t, _ in self.cur) if self.cur else 0
-
-    def flow(self, label, items, indent=7, gap=2):
-        """Items are lists of segments; wrap them across lines at width."""
-        self.new().add(label.ljust(indent), "head")
-        first = True
-        for segs in items:
-            w = sum(len(t) for t, _ in segs)
-            if not first and self.used() + gap + w > self.width:
-                self.new().add(" " * indent)
-                first = True
-            if not first:
-                self.add(" " * gap)
-            for t, st in segs:
-                self.add(t, st)
-            first = False
+    def lines(self, width, B):
+        border = {"quiet": "dim", "active": "active", "hot": "warn"}.get(self.mood, "border")
+        tstyle = {"quiet": "dim", "active": "active", "hot": "warn"}.get(self.mood, "ptitle")
+        iw = width - 4
+        top = [(B["tl"] + B["h"] + " ", border), (self.title, tstyle)]
+        room = max(0, width - 6 - len(self.title) - 2)
+        note = self.note
+        if seg_len(note) > room:
+            note = fit(note, room)
+        if note and seg_len(note):
+            top += [("  ", None)] + note
+        used = seg_len(top)
+        top.append((" " + B["h"] * max(0, width - used - 2) + B["tr"], border))
+        out = [fit(top, width)]
+        for r in self.rows:
+            out.append([(B["v"] + " ", border)] + fit(r, iw) + [(" " + B["v"], border)])
+        out.append([(B["bl"] + B["h"] * (width - 2) + B["br"], border)])
+        return out
 
 
-def render(snap, width=100, ascii_only=False, hostname=None, show_cores=True, self_stats=None,
-           history=None, height=None, proc_rows=10, footer_extra=0):
-    """Snapshot -> lines. With height, the process table fills the space left
-    (blank separators go first on short terminals); otherwise it shows
-    proc_rows rows."""
-    L = Lines(width)
-    h = snap["host"]
-    L.new().add("apple-silicon-top", "title")
-    if hostname:
-        L.add("  " + hostname, "head")
-    L.add(f"  {h['model'] or '?'}  {h['kernel'] or ''}", None)
-    iv = snap["interval_s"]
-    L.add(f"  {time.strftime('%H:%M:%S', time.localtime(snap['time']))}"
-          f"  {('%.1fs' % iv) if iv else 'first sample'}", "dim")
-
-    # CPU
+def _cpu_panel(snap, iw, opts, history, A):
     cpu = snap["cpu"]
-    L.new()
-    L.new().add("CPU".ljust(7), "head").add(fmt_pct(cpu["util"]), level_style(cpu["util"]))
-    if cpu["loadavg"]:
-        L.add("   load " + " ".join(f"{x:.2f}" for x in cpu["loadavg"]), "dim")
-    bw = max(10, min(30, width - 70))
+    u = cpu["util"]
+    note = [(fmt_pct(u).strip(), level_style(u))]
+    la = cpu["loadavg"]
+    if la:
+        ncpu = max(1, len(cpu["cores"]))
+        note += [("  load ", "label"), (" ".join(f"{x:.2f}" for x in la),
+                                        level_style(100 * la[0] / ncpu, 70, 100))]
+    p = Panel("CPU", note)
+    avg_w = 11 if iw >= 52 else 0
+    gw = min(48, max(6, iw - 9 - 5 - 10 - avg_w))
     for cl in cpu["clusters"]:
         cpus = cl["cpus"]
         rng = f"{cpus[0]}-{cpus[-1]}" if len(cpus) > 1 else str(cpus[0])
-        L.new().add(f" {cl['name']:<4}", "head").add(f"{rng:<6}", "dim")
-        L.add(fmt_pct(cl["util"]) + " ", level_style(cl["util"]))
-        L.add("▕" if not ascii_only else "[", "dim").add(bar(cl["util"], bw, ascii_only),
-                                                         level_style(cl["util"]))
-        L.add("▏" if not ascii_only else "]", "dim")
-        L.add(f" {fmt_mhz(cl['freq_mhz']):>5} MHz", None)
-        extra = []
-        if cl["freq_avg_mhz"] is not None:
-            extra.append(f"avg {cl['freq_avg_mhz']:.0f}")
-        if cl["freq_max_mhz"]:
-            extra.append(f"max {cl['freq_max_mhz']:.0f}")
-        if extra:
-            L.add("  (" + ", ".join(extra) + ")", "dim")
-    if show_cores and cpu["cores"]:
-        cw = 15     # "NN " + 6-cell bar + " NNN%" + " "
-        per = max(1, (width - 7) // cw)
+        segs = [(f"{cl['name']:<3}", "head"), (f"{rng:<6}", "label")]
+        segs += gauge(cl["util"], gw, A)
+        segs += [(fmt_pct(cl["util"]), level_style(cl["util"])),
+                 (f" {fmt_mhz(cl['freq_mhz']):>5}", "value"), (" MHz", "label")]
+        if avg_w and cl["freq_avg_mhz"] is not None:
+            segs += [("  avg ", "label"), (f"{cl['freq_avg_mhz']:>4.0f}", "value")]
+        p.add(*segs)
+    if opts["cores"] and cpu["cores"]:
+        per = max(1, (iw + 2) // 14)    # "NN " + 5-cell gauge + " NN%" + gap
         cores = cpu["cores"]
         for i in range(0, len(cores), per):
-            L.new().add(("cores" if i == 0 else "").ljust(7), "dim")
+            segs = []
             for c in cores[i:i + per]:
-                L.add(f"{c['cpu']:>2} ", "dim").add(bar(c["util"], 6, ascii_only, "·"),
-                                                     level_style(c["util"]))
-                L.add(fmt_pct(c["util"], 5) + " ", level_style(c["util"]))
+                if segs:
+                    segs.append(("  ", None))
+                segs += [(f"{c['cpu']:>2} ", "label")] + gauge(c["util"], 5, A)
+                segs.append((fmt_pct(c["util"], 4), level_style(c["util"])))
+            p.add(*segs)
+    if opts["spark"] and history is not None and history.n:
+        for i, row in enumerate(spark_rows(history.vals["cpu"], iw - 5, 100.0, opts["spark"], A)):
+            p.add(("hist " if i == 0 else "     ", "label"), (row, "good"))
+    return p
 
-    # ANE
-    ane = snap["ane"]
-    L.new()
-    if ane["state"] == "active":
-        for d in ane["devices"]:
-            L.new().add("ANE".ljust(7), "head").add(fmt_pct(d["busy_pct"]) + " ",
-                                                    level_style(d["busy_pct"]))
-            L.add("▕" if not ascii_only else "[", "dim").add(bar(d["busy_pct"], bw, ascii_only),
-                                                             level_style(d["busy_pct"]))
-            L.add("▏" if not ascii_only else "]", "dim")
-            js = "-" if d["jobs_per_s"] is None else f"{d['jobs_per_s']:.0f}"
-            L.add(f" {js:>5} jobs/s", None)
-            L.add(f"  {d['runtime_status'] or '?'}", "dim")
-            if d["wedged"]:
-                L.add("  WEDGED", "bad")
-            L.add(f"  {d['name']}", "dim")
-    else:
-        msg = {"absent": "no Neural Engine in the device tree",
-               "disabled": "Neural Engine disabled in the device tree",
-               "driver-not-loaded": "Neural Engine present, driver not loaded",
-               "no-stats": "driver bound, but no ane_stats (stats=0 or older driver)"}
-        L.new().add("ANE".ljust(7), "head").add(msg.get(ane["state"], ane["state"]), "dim")
-    if ane["clients"]:
-        items = []
-        for c in ane["clients"][:4]:
-            u = c["engine_util"].get("ane")
-            seg = [(f"{c['pid']} {(c['comm'] or '?')[:15]} ", None),
-                   (fmt_pct(u).strip() if "ane" in c["engine_util"] else "n/a", level_style(u))]
-            mem = _client_mem(c)
-            if mem is not None:
-                seg.append((f" {fmt_bytes(mem)}", "dim"))
-            items.append(seg)
-        L.flow(" users", items)
 
-    # GPU
-    g = snap["gpu"]
-    gl = L.new().add("GPU".ljust(7), "head")
-    if g["state"] == "absent":
-        gl.add("no GPU render node", "dim")
-    elif g["state"] == "ok":
-        first = True
-        for eng, u in sorted(g["engines"].items()):
-            if not first:
-                L.add("  ")
-            L.add(f"{eng} ", None).add(fmt_pct(u).strip(), level_style(u))
-            first = False
-        L.add(f"   ({len(g['clients'])} clients{'' if g['complete'] else ', own processes'})",
-              "dim")
-    elif g["state"] == "not-reported":
-        gl.add(f"{'/'.join(g['drivers'])}: utilisation not reported by driver", "dim")
-        L.add(f"  ({len(g['clients'])} open clients)", "dim")
-    else:
-        gl.add(f"{'/'.join(g['drivers'])}: no readable clients", "dim")
-    # Per-process GPU use is in the process table (sort with g).
-
-    # Power, battery, sensors
-    sens = snap["sensors"]
-    L.new()
-    pw = [s for s in sens if s["kind"] == "power" and s["label"]]
-    if pw:
-        L.flow("POWER", [[(_short_label(s["label"], "power") + " ", "dim"),
-                          (f"{s['value']:.2f} W", None)] for s in pw])
-    else:
-        L.new().add("POWER".ljust(7), "head").add("no SMC power sensors", "dim")
-    b = snap["battery"]
-    if b:
-        items = [[(f"{b['capacity']}%" if b["capacity"] is not None else "?", None)],
-                 [(b["status"] or "?", "dim")]]
-        if b["power_w"] is not None:
-            items.append([(f"{b['power_w']:.2f} W", None)])
-        if snap["ac_online"] is not None:
-            items.append([("AC " + ("online" if snap["ac_online"] else "offline"), "dim")])
-        L.flow("BATT", items)
-    tm = [s for s in sens if s["kind"] == "temp" and s["label"]]
-    if tm:
-        L.flow("TEMP", [[(_tlabel(s) + " ", "dim"), (f"{s['value']:.1f}°C" if not ascii_only
-                                                     else f"{s['value']:.1f}C", None)]
-                        for s in tm])
-    fans = [s for s in sens if s["kind"] == "fan"]
-    if fans:
-        L.flow("FANS", [[((s["label"] or s["sensor"]) + " ", "dim"), (f"{s['value']:.0f} rpm", None)]
-                        for s in fans])
-    el = [s for s in sens if s["kind"] in ("in", "curr") and s["label"]]
-    if el:
-        L.flow("ELEC", [[(s["label"] + " ", "dim"), (f"{s['value']:.2f} {s['unit']}", None)]
-                        for s in el])
-
-    # Memory and pressure
+def _mem_panel(snap, iw, opts, A):
     m = snap["memory"]
-    L.new()
     mp = _pct(m["used"], m["total"])
-    L.new().add("MEM".ljust(7), "head").add(fmt_pct(mp) + " ", level_style(mp))
-    L.add("▕" if not ascii_only else "[", "dim").add(bar(mp, bw, ascii_only), level_style(mp))
-    L.add("▏" if not ascii_only else "]", "dim")
-    L.add(f" used {fmt_bytes(m['used'])} / {fmt_bytes(m['total'])}", None)
-    L.add(f"  avail {fmt_bytes(m['available'])}", None)
-    items = []
+    st = level_style(mp, 75, 90)
+    p = Panel("Memory", [(f"{fmt_pct(mp).strip()} used", st)])
+    gw = max(6, iw - 5 - 5 - 22)
+    p.add(("used ", "label"), *gauge(mp, gw, A, 75, 90), (fmt_pct(mp), st),
+          (f"  {fmt_gib(m['used'])} / {fmt_gib(m['total'])}", "value"))
+    if opts.get("mem_rows", 9) <= 1:
+        return p
+    items = [[("avail ", "label"), (fmt_gib(m["available"]), "value")]]
     if m["swap_total"]:
-        items.append([("swap ", "dim"), (f"{fmt_bytes(m['swap_used'])} / {fmt_bytes(m['swap_total'])}", None)])
+        items.append([("swap ", "label"),
+                      (f"{fmt_gib(m['swap_used'])} / {fmt_gib(m['swap_total'])}", "value")])
     for z, v in sorted(m["zram"].items()):
         if v["orig"]:
-            items.append([(f"{z} ", "dim"), (f"{fmt_bytes(v['orig'])} in {fmt_bytes(v['used'])}", None)])
-        else:
-            items.append([(f"{z} ", "dim"), ("empty", None)])
+            items.append([(f"{z} ", "label"), (f"{fmt_bytes(v['orig'])}", "value"),
+                          (" in ", "label"), (fmt_bytes(v["used"]), "value")])
     if m["zswapped"]:
-        items.append([("zswap ", "dim"), (f"{fmt_bytes(m['zswapped'])} in {fmt_bytes(m['zswap_pool'])}", None)])
-    if items:
-        L.flow("SWAP", items)
+        items.append([("zswap ", "label"), (fmt_bytes(m["zswapped"]), "value"),
+                      (" in ", "label"), (fmt_bytes(m["zswap_pool"]), "value")])
+    _flow_rows(p, items, iw)
     pr = snap["pressure"]
-    if pr:
-        items = []
-        for res in ("cpu", "memory", "io"):
+    if opts["psi"] and pr:
+        segs = [("PSI  ", "label")]
+        for res, short in (("cpu", "cpu"), ("memory", "mem"), ("io", "io")):
             if res not in pr:
                 continue
-            seg = [(f"{res} ", "dim")]
-            for kind in ("some", "full"):
-                v = pr[res].get(kind, {}).get("avg10")
-                if v is None or (res == "cpu" and kind == "full" and v == 0):
+            some = pr[res].get("some", {}).get("avg10")
+            full = pr[res].get("full", {}).get("avg10")
+            segs.append((f"{short} ", "label"))
+            for i, v in enumerate((some, full)):
+                if v is None or (res == "cpu" and i == 1 and not v):
                     continue
-                st = "bad" if v >= 10 else "warn" if v >= 1 else None
-                seg += [(f"{kind} ", "dim"), (f"{v:.2f}% ", st)]
-            items.append(seg)
-        L.flow("PSI10", items)
+                if i:
+                    segs.append(("/", "label"))
+                segs.append((f"{v:.2f}", "bad" if v >= 10 else "warn" if v >= 1 else "value"))
+            segs.append(("  ", None))
+        p.add(*segs)
+    return p
 
-    # Network and disk throughput
-    io = []
-    n = snap.get("net")
-    if n and n["ifaces"]:
-        io.append([("net ", "dim"), ("rx ", "dim"), (fmt_rate(n["rx_bps"]), None),
-                   ("  tx ", "dim"), (fmt_rate(n["tx_bps"]), None)])
-    dk = snap.get("disk")
-    if dk and dk["disks"]:
-        io.append([("disk ", "dim"), ("read ", "dim"), (fmt_rate(dk["read_bps"]), None),
-                   ("  write ", "dim"), (fmt_rate(dk["write_bps"]), None)])
-    if io:
-        L.flow("IO", io, gap=4)
 
-    # History sparklines
-    if history is not None and history.n:
-        L.new()
-        cells = history.cells(ascii_only)
-        cw = max(12, (width - 7) // 2 - 2)
-        for i in range(0, len(cells), 2):
-            L.new().add(("HIST" if i == 0 else "").ljust(7), "head")
-            for j, (label, spark_w, last, st) in enumerate(cells[i:i + 2]):
-                if j:
-                    L.add("  ")
-                text = spark_w(cw - 14)
-                L.add(f"{label:<4}", "dim").add(text, st).add(f" {last:>8}", None)
+def _flow_rows(p, items, iw, gap=2):
+    row = []
+    for segs in items:
+        w = seg_len(segs)
+        if row and seg_len(row) + gap + w > iw:
+            p.add(*row)
+            row = []
+        if row:
+            row.append((" " * gap, None))
+        row += segs
+    if row:
+        p.add(*row)
 
-    # Footer (built first so the process table can fill the space left)
-    d = snap["drm"]
-    foot = []
-    if self_stats:
-        foot.append((f"astop {self_stats['cpu_pct']:.2f}% cpu, {self_stats['rss_mib']:.0f} MiB  ",
-                     "dim"))
-    if d["root"]:
-        foot.append(("fdinfo: all processes (root)", "dim"))
-    else:
-        foot.append((f"fdinfo: own processes only ({d['procs_unreadable']} others need root)",
-                     "dim"))
-    foot_lines = 2 + footer_extra       # blank + footer (+ keys line in curses)
 
-    # Process table
-    pt = snap.get("procs")
-    if pt is not None:
-        if height is not None:
-            room = height - len(L.lines) - foot_lines - 3
-            if room < 8:                # squeeze out blank separator lines first
-                L.lines = [ln for ln in L.lines if ln]
-                room = height - len(L.lines) - foot_lines - 3
-            rows = max(0, room)
+ANE_MSG = {"absent": "no Neural Engine in the device tree",
+           "disabled": "Neural Engine disabled in the device tree",
+           "driver-not-loaded": "Neural Engine present, driver not loaded",
+           "no-stats": "driver bound, but no ane_stats (stats=0 or older driver)"}
+
+
+def _ane_rows(p, snap, iw, opts, history, A, prefix=""):
+    ane = snap["ane"]
+    if ane["state"] != "active":
+        p.add((prefix, "label"), (ANE_MSG.get(ane["state"], ane["state"]), "dim"))
+        return 0.0
+    busy = 0.0
+    for d in ane["devices"]:
+        b = d["busy_pct"]
+        busy = max(busy, b or 0.0)
+        js = "-" if d["jobs_per_s"] is None else f"{d['jobs_per_s']:.0f}"
+        gw = max(6, iw - len(prefix) - 5 - 5 - 15 - 11)
+        segs = [(prefix or "busy ", "label")] + gauge(b, gw, A)
+        segs += [(fmt_pct(b), level_style(b)), (f"  {js:>5}", "value"), (" jobs/s", "label"),
+                 (f"  {d['runtime_status'] or '?'}", "dim")]
+        if d["wedged"]:
+            segs.append(("  WEDGED", "bad"))
+        p.add(*segs)
+    if not prefix:
+        for c in ane["clients"][:2]:
+            u = c["engine_util"].get("ane")
+            segs = [("user ", "label"), (f"{c['pid']} ", "label"),
+                    (f"{(c['comm'] or '?')[:20]} ", "value"),
+                    (fmt_pct(u).strip() if "ane" in c["engine_util"] else "n/a",
+                     level_style(u))]
+            mem = _client_mem(c)
+            if mem is not None:
+                segs += [("  ", None), (fmt_bytes(mem), "value")]
+            p.add(*segs)
+        if opts["spark"] and history is not None and history.n:
+            for i, row in enumerate(spark_rows(history.vals["ane"], iw - 5, 100.0,
+                                               opts["spark"], A)):
+                p.add(("hist " if i == 0 else "     ", "label"),
+                      (row, "good" if busy >= 1 else "dim"))
+    return busy
+
+
+def _gpu_rows(p, snap, iw, opts, history, A, prefix=""):
+    g = snap["gpu"]
+    drv = "/".join(g["drivers"])
+    if g["state"] == "absent":
+        p.add((prefix, "label"), ("no GPU render node", "dim"))
+        return 0.0
+    if g["state"] == "not-reported":
+        msg = f"{drv}: utilisation not reported by driver"
+        more = f"({len(g['clients'])} open clients)"
+        if len(prefix) + len(msg) + 2 + len(more) <= iw:
+            p.add((prefix, "label"), (msg, "dim"), ("  " + more, "dim"))
         else:
-            rows = proc_rows
-        if rows > 0:
-            render_procs(L, pt, rows, width)
-    L.new()
-    L.new()
-    for t, st in foot:
-        L.add(t, st)
-    return L.lines
+            p.add((prefix, "label"), (msg, "dim"))
+            p.add((" " * len(prefix), None), (more, "dim"))
+        return 0.0
+    if g["state"] == "no-clients":
+        p.add((prefix, "label"), (f"{drv}: no readable clients", "dim"))
+        return 0.0
+    busy = g.get("busy_pct") or 0.0
+    if prefix:
+        segs = [(prefix, "label")]
+        for eng, u in sorted(g["engines"].items()):
+            segs += [(f"{eng} ", "label"), (fmt_pct(u).strip(), level_style(u)), ("  ", None)]
+        p.add(*segs)
+        return busy
+    lw = max([len(e) for e in g["engines"]] + [4]) + 1
+    gw = max(6, iw - lw - 5)
+    for eng, u in sorted(g["engines"].items()):
+        p.add((f"{eng:<{lw}}", "label"), *gauge(u, gw, A), (fmt_pct(u), level_style(u)))
+    if opts["spark"] and history is not None and history.n:
+        for i, row in enumerate(spark_rows(history.vals["gpu"], iw - 5, 100.0,
+                                           opts["spark"], A)):
+            p.add(("hist " if i == 0 else "     ", "label"),
+                  (row, "good" if busy >= 1 else "dim"))
+    p.add((f"{len(g['clients'])} clients{'' if g['complete'] else ' (own processes)'}",
+           "dim"))
+    return busy
 
 
-def render_procs(L, pt, rows, width):
+def _mood(busy):
+    return "quiet" if busy < 1 else "hot" if busy >= 50 else "active"
+
+
+def _ane_panel(snap, iw, opts, history, A):
+    p = Panel("ANE")
+    busy = _ane_rows(p, snap, iw, opts, history, A)
+    ane = snap["ane"]
+    if ane["state"] == "active":
+        d = ane["devices"][0]
+        p.note = [(fmt_pct(d["busy_pct"]).strip(), level_style(d["busy_pct"]))]
+        if d["jobs_per_s"] is not None:
+            p.note += [("  ", None), (f"{d['jobs_per_s']:.0f}", "value"), (" jobs/s", "label")]
+    p.mood = _mood(busy)
+    return p
+
+
+def _gpu_panel(snap, iw, opts, history, A):
+    p = Panel("GPU")
+    busy = _gpu_rows(p, snap, iw, opts, history, A)
+    g = snap["gpu"]
+    if g["state"] == "ok":
+        p.note = [(fmt_pct(g.get("busy_pct")).strip(), level_style(g.get("busy_pct")))]
+    p.mood = _mood(busy)
+    return p
+
+
+def _accel_panel(snap, iw, opts, history, A):
+    p = Panel("ANE / GPU")
+    b1 = _ane_rows(p, snap, iw, opts, history, A, prefix="ANE ")
+    b2 = _gpu_rows(p, snap, iw, opts, history, A, prefix="GPU ")
+    p.mood = _mood(max(b1, b2))
+    return p
+
+
+def _power_panel(snap, iw, opts, history, A):
+    sens = snap["sensors"]
+    pw = [s for s in sens if s["kind"] == "power" and s["label"]]
+    p = Panel("Power")
+    if pw:
+        p.note = [(f"{pw[0]['value']:.1f} W", "value"),
+                  (" " + _short_label(pw[0]["label"], "power").lower(), "label")]
+        per = 2 if iw >= 56 else 1
+        cw = (iw - 2 * (per - 1)) // per
+        for i in range(0, min(len(pw), per * opts["power_rows"]), per):
+            segs = []
+            for s in pw[i:i + per]:
+                if segs:
+                    segs.append(("  ", None))
+                lab = _short_label(s["label"], "power")[:cw - 9]
+                segs += [(f"{lab:<{cw - 9}}", "label"), (f"{s['value']:>7.2f} W", "value")]
+            p.add(*segs)
+    else:
+        p.add(("no SMC power sensors", "dim"))
+    b = snap["battery"]
+    if b and opts["battery"]:
+        segs = [("battery ", "label"),
+                (f"{b['capacity']}%" if b["capacity"] is not None else "?", "value"),
+                (f"  {b['status'] or '?'}", "label")]
+        if b["power_w"] is not None:
+            segs += [("  ", None), (f"{b['power_w']:.2f} W", "value")]
+        if snap["ac_online"] is not None:
+            segs.append(("  AC " + ("online" if snap["ac_online"] else "offline"), "label"))
+        p.add(*segs)
+    if pw and opts["spark"] and history is not None and history.n:
+        vals = [v for v in history.vals["power"] if v is not None]
+        hi = max(vals) if vals else 1.0
+        # Scaled from just below the window's minimum, so changes are visible
+        # on top of the machine's base load; the range is printed beside it.
+        lo = min(vals) * 0.9 if vals else 0.0
+        rows = spark_rows(history.vals["power"], iw - 5 - 13, max(hi, lo + 0.1), opts["spark"],
+                          A, lo=lo)
+        for i, row in enumerate(rows):
+            tail = (f" max {hi:5.1f} W" if i == len(rows) - 1 else
+                    f" min {min(vals):5.1f} W" if vals else " " * 13)
+            p.add(("hist " if i == 0 else "     ", "label"), (row, "good"), (tail, "label"))
+    return p
+
+
+def _sensors_panel(snap, iw, opts, A):
+    sens = snap["sensors"]
+    tm = [s for s in sens if s["kind"] == "temp" and s["label"]]
+    fans = [s for s in sens if s["kind"] == "fan"]
+    el = [s for s in sens if s["kind"] in ("in", "curr") and s["label"]]
+    if not (tm or fans or el):
+        return None
+    hot = max([s["value"] for s in tm] or [0])
+    p = Panel("Sensors", [(f"max {hot:.0f}" + ("°C" if not A else "C"), temp_style(hot))]
+              if tm else None)
+    per = 2 if iw >= 50 else 1
+    cw = (iw - 2 * (per - 1)) // per
+    unit = "°C" if not A else "C"
+    cells = [(_tlabel(s), f"{s['value']:.1f}{unit}", temp_style(s["value"])) for s in tm]
+    cells += [((s["label"] or s["sensor"]), f"{s['value']:.0f} rpm", "value") for s in fans]
+    cells += [(s["label"], f"{s['value']:.2f} {s['unit']}", "value") for s in el]
+    for i in range(0, len(cells), per):
+        segs = []
+        for lab, val, st in cells[i:i + per]:
+            if segs:
+                segs.append(("  ", None))
+            lw = cw - 10
+            segs += [(f"{lab[:lw]:<{lw}}", "label"), (f"{val:>10}", st)]
+        p.add(*segs)
+    return p
+
+
+def _io_panel(snap, iw, opts, A):
+    n, dk = snap.get("net"), snap.get("disk")
+    if not ((n and n["ifaces"]) or (dk and dk["disks"])):
+        return None
+    p = Panel("Network / Disk")
+    if n and n["ifaces"]:
+        p.add(("net   ", "label"), ("rx ", "label"), (f"{fmt_rate(n['rx_bps']):>11}", "value"),
+              ("   tx ", "label"), (f"{fmt_rate(n['tx_bps']):>11}", "value"))
+    if dk and dk["disks"]:
+        p.add(("disk  ", "label"), ("rd ", "label"), (f"{fmt_rate(dk['read_bps']):>11}", "value"),
+              ("   wr ", "label"), (f"{fmt_rate(dk['write_bps']):>11}", "value"))
+    return p
+
+
+def _stack(panels, width, B, target=None):
+    """Panels above each other; the last one grows to `target` lines."""
+    panels = [p for p in panels if p is not None]
+    if target is not None and panels:
+        extra = target - sum(p.height for p in panels)
+        for _ in range(max(0, extra)):
+            panels[-1].add()
+    out = []
+    for p in panels:
+        out += p.lines(width, B)
+    return out
+
+
+def _body(snap, width, B, opts, history, A):
+    iw2 = lambda w: w - 4    # noqa: E731  (inner width of a panel)
+    if width >= TWO_COLUMNS:
+        lw = width // 2
+        rw = width - lw
+        left = [_cpu_panel(snap, iw2(lw), opts, history, A), _mem_panel(snap, iw2(lw), opts, A)]
+        if opts["io"]:
+            left.append(_io_panel(snap, iw2(lw), opts, A))
+        if opts["merge"]:
+            right = [_accel_panel(snap, iw2(rw), opts, history, A)]
+        else:
+            right = [_ane_panel(snap, iw2(rw), opts, history, A),
+                     _gpu_panel(snap, iw2(rw), opts, history, A)]
+        right.append(_power_panel(snap, iw2(rw), opts, history, A))
+        if opts["sensors"]:
+            right.append(_sensors_panel(snap, iw2(rw), opts, A))
+        left = [p for p in left if p is not None]
+        right = [p for p in right if p is not None]
+        h = max(sum(p.height for p in left), sum(p.height for p in right))
+        L = _stack(left, lw, B, h)
+        R = _stack(right, rw, B, h)
+        return [a + b for a, b in zip(L, R)]
+    iw = iw2(width)
+    panels = [_cpu_panel(snap, iw, opts, history, A)]
+    if opts["merge"]:
+        panels.append(_accel_panel(snap, iw, opts, history, A))
+    else:
+        panels += [_ane_panel(snap, iw, opts, history, A), _gpu_panel(snap, iw, opts, history, A)]
+    if opts.get("merge_pm"):
+        pw, mem = _power_panel(snap, iw, opts, history, A), _mem_panel(snap, iw, opts, A)
+        both = Panel("Power / Memory", pw.note + [("  ", None)] + mem.note)
+        both.rows = pw.rows + mem.rows
+        panels.append(both)
+    else:
+        panels += [_power_panel(snap, iw, opts, history, A), _mem_panel(snap, iw, opts, A)]
+    if opts["io"]:
+        panels.append(_io_panel(snap, iw, opts, A))
+    if opts["sensors"]:
+        panels.append(_sensors_panel(snap, iw, opts, A))
+    return _stack(panels, width, B)
+
+
+PROC_COLS = (("pid", "PID", 7, ">"), (None, "USER", 9, "<"), (None, "COMMAND", 0, "<"),
+             ("cpu", "CPU%", 6, ">"), ("mem", "RSS", 9, ">"), ("gpu", "GPU%", 5, ">"),
+             ("ane", "ANE%", 5, ">"))
+
+
+def _procs_lines(pt, rows, width, B, root, A=False):
+    iw = width - 4
+    fixed = sum(c[2] for c in PROC_COLS) + 3 * (len(PROC_COLS) - 1)
+    cmd_w = max(8, iw - fixed)
+    widths = [c[2] or cmd_w for c in PROC_COLS]
+    sep = (" " + B["v"] + " ", "border")
     sort = pt["sort"]
-    cols = [("pid", f"{'PID':>7}"), (None, f" {'USER':<9}"), (None, f" {'COMMAND':<18}"),
-            ("cpu", f"{'CPU%':>7}"), ("mem", f"{'RSS':>10}"), ("gpu", f"{'GPU%':>6}"),
-            ("ane", f"{'ANE%':>6}")]
-    L.new()
-    L.new().add("PROCS".ljust(7), "head").add(
-        f"{pt['count']} processes, sorted by {sort.upper()}", "dim")
-    L.new()
-    for key, text in cols:
-        L.add(text, "head" if key == sort else "dim")
+    dot = " - " if A else " · "
+    p = Panel("Processes", [(f"{pt['count']}", "value"), (dot + "sorted by ", "label"),
+                            ({"mem": "RSS"}.get(sort, sort.upper()), "head"),
+                            ("" if root else dot + "GPU/ANE: own processes only", "label")])
+    head = []
+    for i, (key, name, _, align) in enumerate(PROC_COLS):
+        if i:
+            head.append(sep)
+        text = f"{name:>{widths[i]}}" if align == ">" else f"{name:<{widths[i]}}"
+        head.append((text, "head" if key == sort else "label"))
+    p.add(*head)
+    rule = B["h"] * widths[0]
+    for w in widths[1:]:
+        rule += B["h"] + B["x"] + B["h"] + B["h"] * w
+    p.add((rule, "border"))
     for r in pt["rows"][:rows]:
         name = r["comm"] or "?"
         if r.get("kthread"):
-            name = f"[{name[:16]}]"
+            name = f"[{name}]"
         cpu = r["cpu"]
         gpu = "" if not r["gpu_open"] else ("n/a" if r["gpu"] is None else f"{r['gpu']:.0f}")
         ane = "" if not r["ane_open"] else ("n/a" if r["ane"] is None else f"{r['ane']:.0f}")
-        L.new().add(f"{r['pid']:>7} {(r['user'] or '?')[:9]:<9} {name[:18]:<18}", None)
-        L.add(("-" if cpu is None else f"{cpu:.1f}").rjust(7),
-              level_style(None if cpu is None else min(100.0, cpu)) if cpu and cpu >= 1 else None)
-        L.add(("-" if r.get("kthread") else fmt_bytes(r["rss"])).rjust(10), None)
-        L.add(gpu.rjust(6), level_style(r["gpu"]) if r["gpu"] else "dim")
-        L.add(ane.rjust(6), level_style(r["ane"]) if r["ane"] else "dim")
+        cells = [(f"{r['pid']:>{widths[0]}}", "label"),
+                 (f"{(r['user'] or '?')[:widths[1]]:<{widths[1]}}", "label"),
+                 (f"{name[:widths[2]]:<{widths[2]}}", "value"),
+                 (("-" if cpu is None else f"{cpu:.1f}").rjust(widths[3]),
+                  level_style(min(100.0, cpu)) if cpu and cpu >= 1 else "label"),
+                 (("-" if r.get("kthread") else fmt_bytes(r["rss"])).rjust(widths[4]), "value"),
+                 (gpu.rjust(widths[5]), level_style(r["gpu"]) if r["gpu"] else "dim"),
+                 (ane.rjust(widths[6]), level_style(r["ane"]) if r["ane"] else "dim")]
+        segs = []
+        for i, c in enumerate(cells):
+            if i:
+                segs.append(sep)
+            segs.append(c)
+        p.add(*segs)
+    return p.lines(width, B)
+
+
+def render(snap, width=100, ascii_only=False, hostname=None, show_cores=True, self_stats=None,
+           history=None, height=None, proc_rows=10, footer_extra=0, state=None):
+    """Snapshot -> lines of (text, style) segments.
+
+    With height, panels are condensed (LEVELS) until the process table gets
+    at least MIN_PROC_ROWS rows, and the table fills the rest; otherwise it
+    shows proc_rows rows. state (a dict kept by the caller) remembers the
+    condensing level between frames so a frame usually renders once.
+    """
+    A = ascii_only
+    B = BOX_A if A else BOX_U
+    h = snap["host"]
+    iv = snap["interval_s"]
+    header = [("astop", "ptitle")]
+    if hostname:
+        header += [("  " + hostname, "head")]
+    header += [(f"  {h['model'] or '?'}", "value"), (f"  {h['kernel'] or ''}", "label"),
+               (f"  {time.strftime('%H:%M:%S', time.localtime(snap['time']))}", "value"),
+               (f"  {('%.1fs' % iv) if iv else 'first sample'}", "label")]
+    d = snap["drm"]
+    foot = []
+    if self_stats:
+        foot.append((f"astop {self_stats['cpu_pct']:.2f}% cpu, {self_stats['rss_mib']:.0f} MiB"
+                     + ("  -  " if A else "  ·  "), "label"))
+    foot.append(("fdinfo: all processes (root)" if d["root"] else
+                 f"fdinfo: own processes only ({d['procs_unreadable']} others need root)",
+                 "label"))
+    pt = snap.get("procs")
+    start = 0
+    if state is not None and height is not None:
+        state["frames"] = state.get("frames", 0) + 1
+        if state.get("key") == (width, height) and state["frames"] % 10:
+            start = state.get("level", 0)
+    level = start
+    for level in range(start, len(LEVELS)):
+        opts = dict(LEVELS[level])
+        if not show_cores:
+            opts["cores"] = False
+        body = _body(snap, width, B, opts, history, A)
+        if height is None or pt is None:
+            break
+        room = height - 1 - len(body) - 1 - footer_extra - 4
+        if room >= MIN_PROC_ROWS:
+            break
+    if state is not None and height is not None:
+        state["level"], state["key"] = level, (width, height)
+    lines = [_merge(ln) for ln in [fit(header, width)] + body]
+    if pt is not None:
+        if height is not None:
+            rows = height - len(lines) - 1 - footer_extra - 4
+        else:
+            rows = proc_rows
+        if rows > 0:
+            # The table only changes when it is swept (every few seconds); the
+            # collector then hands over a new object, so identity is the key.
+            key = (id(pt), rows, width, d["root"], A)
+            if state is not None and state.get("pt_key") == key and state.get("pt_obj") is pt:
+                lines += state["pt_lines"]
+            else:
+                pl = [_merge(ln) for ln in _procs_lines(pt, rows, width, B, d["root"], A)]
+                if state is not None:
+                    state.update(pt_key=key, pt_obj=pt, pt_lines=pl)
+                lines += pl
+    lines.append(_merge(fit(foot, width)))
+    return lines
+
+
+def _merge(segs):
+    """Join neighbouring segments of the same style (fewer curses calls)."""
+    out = []
+    for t, st in segs:
+        if not t:
+            continue
+        if out and out[-1][1] == st:
+            out[-1] = (out[-1][0] + t, st)
+        else:
+            out.append((t, st))
+    return out
 
 
 SPARKS = " ▁▂▃▄▅▆▇█"
@@ -1802,22 +2116,6 @@ class History:
             self.vals[k].append(v)
             self.last[k] = v
         self.n += 1
-
-    def cells(self, ascii_only=False):
-        out = []
-        for k, label in (("cpu", "CPU"), ("gpu", "GPU"), ("ane", "ANE"), ("power", "PWR")):
-            vals = self.vals[k]
-            last = self.last.get(k)
-            if k == "power":
-                hi = max([v for v in vals if v is not None] or [1.0])
-                text = "-" if last is None else f"{last:.1f} W"
-            else:
-                hi = 100.0
-                text = "n/a" if last is None else f"{last:.0f}%"
-            out.append((label, (lambda w, vals=vals, hi=hi: sparkline(vals, w, hi, ascii_only)),
-                        text, "good"))
-        return out
-
 
 def fmt_rate(v):
     if v is None:
@@ -1885,27 +2183,80 @@ class SelfStats:
 
 STYLES = {}
 
+# Style -> (colour name or None, attributes). Only the eight basic colours are
+# used, so 8-colour terminals look the same as 256-colour ones.
+STYLE_SPEC = {
+    None: (None, ()),
+    "label": (None, ("dim",)),          # field names, units
+    "dim": (None, ("dim",)),            # idle or missing values
+    "value": (None, ("bold",)),         # numbers worth reading
+    "good": ("green", ()),
+    "warn": ("yellow", ("bold",)),
+    "bad": ("red", ("bold",)),
+    "head": ("cyan", ("bold",)),        # cluster names, sorted column
+    "ptitle": ("cyan", ("bold",)),      # panel titles
+    "title": ("cyan", ("bold",)),
+    "border": ("blue", ()),
+    "active": ("green", ("bold",)),     # busy ANE/GPU panel
+}
+# Without colour (NO_COLOR, monochrome terminals): meaning through attributes.
+STYLE_MONO = {"good": (), "warn": ("bold",), "bad": ("bold", "reverse"), "border": ("dim",),
+              "active": ("bold",)}
 
-def _init_styles():
-    curses.start_color()
-    try:
-        curses.use_default_colors()
-        bg = -1
-    except curses.error:
-        bg = curses.COLOR_BLACK
-    pairs = {"good": curses.COLOR_GREEN, "warn": curses.COLOR_YELLOW,
-             "bad": curses.COLOR_RED, "head": curses.COLOR_CYAN,
-             "title": curses.COLOR_CYAN}
-    for i, (k, col) in enumerate(pairs.items(), start=1):
+
+def use_color():
+    """False when NO_COLOR is set (https://no-color.org)."""
+    return not os.environ.get("NO_COLOR")
+
+
+def _init_styles(color):
+    attr = {"bold": curses.A_BOLD, "dim": curses.A_DIM, "reverse": curses.A_REVERSE}
+    pairs = {}
+    if color:
+        curses.start_color()
         try:
-            curses.init_pair(i, col, bg)
-            STYLES[k] = curses.color_pair(i)
+            curses.use_default_colors()
+            bg = -1
         except curses.error:
-            STYLES[k] = 0
-    STYLES["title"] |= curses.A_BOLD
-    STYLES["head"] |= curses.A_BOLD
-    STYLES["dim"] = curses.A_DIM
-    STYLES[None] = 0
+            bg = curses.COLOR_BLACK
+        for i, name in enumerate(("green", "yellow", "red", "cyan", "blue"), start=1):
+            try:
+                curses.init_pair(i, getattr(curses, "COLOR_" + name.upper()), bg)
+                pairs[name] = curses.color_pair(i)
+            except curses.error:
+                pairs[name] = 0
+    for style, (col, attrs) in STYLE_SPEC.items():
+        if not color:
+            attrs = STYLE_MONO.get(style, attrs)
+            col = None
+        v = pairs.get(col, 0) if col else 0
+        for a in attrs:
+            v |= attr[a]
+        STYLES[style] = v
+
+
+ANSI_COLOR = {"green": 32, "yellow": 33, "red": 31, "cyan": 36, "blue": 34}
+ANSI_ATTR = {"bold": 1, "dim": 2, "reverse": 7}
+
+
+def lines_to_ansi(lines, width, color=True):
+    """The same lines with ANSI SGR escapes (for --color and captures)."""
+    out = []
+    for segs in lines:
+        s, n = [], 0
+        for t, st in segs:
+            if n >= width:
+                break
+            t = t[:width - n]
+            n += len(t)
+            col, attrs = STYLE_SPEC.get(st, (None, ()))
+            if not color:
+                attrs = STYLE_MONO.get(st, attrs)
+                col = None
+            codes = [ANSI_ATTR[a] for a in attrs] + ([ANSI_COLOR[col]] if col else [])
+            s.append(f"\x1b[{';'.join(map(str, codes))}m{t}\x1b[0m" if codes else t)
+        out.append("".join(s).rstrip())
+    return "\n".join(out)
 
 
 def run_curses(args, collector, hostname):
@@ -1914,11 +2265,7 @@ def run_curses(args, collector, hostname):
             curses.curs_set(0)
         except curses.error:
             pass
-        if curses.has_colors():
-            _init_styles()
-        else:
-            for k in ("good", "warn", "bad", "head", "title", "dim", None):
-                STYLES[k] = 0
+        _init_styles(curses.has_colors() and use_color())
         stdscr.timeout(100)
         interval = args.interval
         selfst = SelfStats()
@@ -1971,9 +2318,13 @@ def draw(stdscr, snap, args, hostname, ui, history):
     h, w = stdscr.getmaxyx()
     lines = render(snap, width=w, ascii_only=args.ascii, hostname=hostname,
                    show_cores=ui["cores"], self_stats=ui["self"], history=history,
-                   height=h, footer_extra=1)
-    lines.append([(f"q quit  +/- interval ({ui['interval']:.1f}s)  sort: c cpu  m mem  "
-                   f"g gpu  a ane  p pid  k cores", "dim")])
+                   height=h, footer_extra=1, state=ui.setdefault("layout", {}))
+    keys = [("q", "quit"), ("+/-", f"interval {ui['interval']:.1f}s"), ("c", "cpu"),
+            ("m", "mem"), ("g", "gpu"), ("a", "ane"), ("p", "pid"), ("k", "cores")]
+    segs = []
+    for k, what in keys:
+        segs += [(k, "head"), (" " + what + "   ", "label")]
+    lines.append(fit(segs, w))
     lines = lines[:h]
     # Only lines that differ from the last frame are rewritten.
     prev = ui.get("frame")
@@ -1981,18 +2332,33 @@ def draw(stdscr, snap, args, hostname, ui, history):
         stdscr.erase()
         prev = []
     for y, segs in enumerate(lines):
-        if y < len(prev) and prev[y] == segs:
+        old = prev[y] if y < len(prev) else None
+        if old is segs or old == segs:
             continue
-        try:
-            stdscr.move(y, 0)
-            stdscr.clrtoeol()
-        except curses.error:
-            pass
+        lo, hi = 0, len(segs)
         x = 0
-        for text, style in segs:
-            if x >= w - 1:
+        if old is not None and seg_len(old) == seg_len(segs):
+            # Same width: rewrite only the segments between the common
+            # beginning and end (in two-column rows often one side only).
+            n = min(len(old), len(segs))
+            while lo < n and old[lo] == segs[lo]:
+                x += len(segs[lo][0])
+                lo += 1
+            k = 0
+            while k < n - lo and old[-1 - k] == segs[-1 - k]:
+                k += 1
+            hi = len(segs) - k
+        else:
+            try:
+                stdscr.move(y, 0)
+                stdscr.clrtoeol()
+            except curses.error:
+                pass
+        for text, style in segs[lo:hi]:
+            if x >= w:
                 break
-            t = text[:w - 1 - x]
+            # The bottom-right cell raises curses.error after writing; ignored.
+            t = text[:w - x]
             try:
                 stdscr.addstr(y, x, t, STYLES.get(style, 0))
             except curses.error:
@@ -2066,14 +2432,20 @@ def parse_args(argv=None):
                     help="process table order (default cpu)")
     ap.add_argument("-p", "--procs", type=int, default=None, metavar="N",
                     help="process rows for --once/--count text (default 10) and --json (default 20)")
-    ap.add_argument("--proc-interval", type=float, default=3.0,
-                    help="seconds between sweeps of the process table (default 3)")
+    ap.add_argument("--proc-interval", type=float, default=5.0,
+                    help="seconds between sweeps of the process table (default 5)")
     ap.add_argument("--no-procs", action="store_true",
                     help="no process table (lowest overhead)")
     ap.add_argument("--ascii", action="store_true", help="ASCII bars only")
     ap.add_argument("--no-cores", action="store_true", help="hide per-core bars")
     ap.add_argument("--no-hostname", action="store_true", help="omit the host name")
     ap.add_argument("--width", type=int, default=None, help="text width for --once/--count")
+    ap.add_argument("--height", type=int, default=None,
+                    help="text height for --once/--count: lay out panels and the process "
+                    "table for a terminal this tall (default: show --procs rows)")
+    ap.add_argument("--color", action="store_true",
+                    help="--once/--count text with ANSI colours (attributes only if NO_COLOR "
+                    "is set)")
     ap.add_argument("--root", default="/", help=argparse.SUPPRESS)  # fixture tree (tests)
     ap.add_argument("--record", metavar="DIR",
                     help="record the files read for two samples into DIR (test fixtures); "
@@ -2094,14 +2466,17 @@ def main(argv=None):
         locale.setlocale(locale.LC_ALL, "")
     except locale.Error:
         pass
+    # Box drawing, blocks and sparklines need UTF-8; anything else gets ASCII.
     enc = (getattr(sys.stdout, "encoding", None) or "").lower()
-    if "utf" not in enc:
+    if "utf" not in enc or "utf" not in (locale.getpreferredencoding(False) or "").lower():
         args.ascii = True
     hostname = None if args.no_hostname else os.uname().nodename
     col = Collector(Source(args.root), scan_interval=args.scan_interval,
                     proc_interval=args.proc_interval, procs=not args.no_procs)
     col.proc_sort = args.sort
     col.proc_limit = args.procs if args.procs is not None else (20 if args.json else 10)
+    if args.height and not args.json:
+        col.proc_limit = max(col.proc_limit, args.height)
     selfst = SelfStats()
     history = History()
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -2131,10 +2506,14 @@ def main(argv=None):
             print(json.dumps(snap, sort_keys=True), flush=True)
         else:
             history.add(snap)
-            print(lines_to_text(render(snap, width=width, ascii_only=args.ascii,
-                                       hostname=hostname, show_cores=not args.no_cores,
-                                       self_stats=st, history=history if count != 1 else None,
-                                       proc_rows=col.proc_limit), width), flush=True)
+            lines = render(snap, width=width, ascii_only=args.ascii, hostname=hostname,
+                           show_cores=not args.no_cores, self_stats=st,
+                           history=history if count != 1 else None,
+                           height=args.height, proc_rows=col.proc_limit)
+            if args.color:
+                print(lines_to_ansi(lines, width, use_color()), flush=True)
+            else:
+                print(lines_to_text(lines, width), flush=True)
             if count != 1:
                 print(flush=True)
         n += 1

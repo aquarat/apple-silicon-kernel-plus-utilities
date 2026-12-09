@@ -6,6 +6,7 @@ Run from the repository root:  python3 -m unittest discover -s tests -v
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -186,7 +187,7 @@ class RecordedFixtureTests(unittest.TestCase):
                         self.assertIn("CPU", text)
                         self.assertIn("ANE", text)
                         self.assertIn("GPU", text)
-                        self.assertIn("MEM", text)
+                        self.assertIn("Memory", text)
                         for line in text.splitlines():
                             self.assertLessEqual(len(line), width)
 
@@ -382,7 +383,7 @@ class SyntheticTests(unittest.TestCase):
         self.assertAlmostEqual(a[300], 40.0)
         self.assertAlmostEqual(a[301], 10.0)
         text = astop.lines_to_text(astop.render(snap, width=100), 100)
-        self.assertIn("render 25%", text)
+        self.assertRegex(text, r"render .* 25%")
 
     def test_asahi_fdinfo_keys_two_files_per_process(self):
         # The asahi driver's keys (vertex/fragment/compute, *-memory). Mesa opens
@@ -454,8 +455,8 @@ class SyntheticTests(unittest.TestCase):
         self.assertEqual(pw, {"Total System Power": 5.0, "Some Future Rail Power": 1.5})
         self.assertNotIn("tas2764", [s["chip"] for s in snap["sensors"]])
         text = astop.lines_to_text(astop.render(snap, width=100), 100)
-        self.assertIn("Some Future Rail 1.50 W", text)
-        self.assertIn("Heatsink 41.5", text)
+        self.assertRegex(text, r"Some Future Rail +1\.50 W")
+        self.assertRegex(text, r"Heatsink +41\.5")
         self.assertIn("1200 rpm", text)
 
     def test_battery(self):
@@ -679,7 +680,7 @@ class ProcTableTests(unittest.TestCase):
         self.assertEqual((row["pid"], row["comm"]), (50, "python"))
         self.assertAlmostEqual(row["cpu"], 100.0 * (hz // 2) / hz)
         text = astop.lines_to_text(astop.render(snap, width=100), 100)
-        self.assertIn("PROCS", text)
+        self.assertIn("Processes", text)
         self.assertIn("python", text)
         json.dumps(snap)
 
@@ -720,35 +721,147 @@ class IoAndHistoryTests(unittest.TestCase):
         self.assertAlmostEqual(snap["disk"]["write_bps"], 8 * 512 / 2)
         self.assertIsNone(snap["procs"])
         text = astop.lines_to_text(astop.render(snap, width=100), 100)
-        self.assertIn("net rx 1.0 kB/s", text)
-        self.assertNotIn("PROCS", text)
+        self.assertRegex(text, r"net +rx +1\.0 kB/s")
+        self.assertNotIn("Processes", text)
 
     def test_sparkline(self):
         self.assertEqual(astop.sparkline([0, 50, 100, None], 4), " ▄█ ")
         self.assertEqual(astop.sparkline([100], 3), "  █")
         self.assertEqual(astop.sparkline([0, 100], 2, ascii_only=True), " %")
 
-    def test_history_and_height_fill(self):
-        names = fixture_dirs()
-        if not names:
-            self.skipTest("no fixtures")
-        snap, *_ = snapshot_from_fixture(names[0])
+
+class LayoutTests(unittest.TestCase):
+    """The panel layout at typical terminal sizes, on every recorded fixture."""
+
+    SIZES = ((80, 24), (120, 40), (200, 60))
+
+    def snap(self, name):
+        snap, *_ = snapshot_from_fixture(name)
         snap["procs"] = astop.derive_procs(
-            {i: {"pid": i, "comm": f"p{i}", "cpu": float(i), "rss": 4096, "user": "u",
-                 "kthread": False} for i in range(1, 60)}, [], "cpu", None)
+            {i: {"pid": i, "comm": f"process-{i}", "cpu": float(i), "rss": 4096 * i,
+                 "user": "user", "kthread": False} for i in range(1, 80)}, [], "cpu", None)
         h = astop.History()
-        h.add(snap)
-        h.add(snap)
-        for height in (30, 45, 70):
-            lines = astop.render(snap, width=100, history=h, height=height, footer_extra=1)
-            self.assertLessEqual(len(lines), height - 1, height)
-            text = astop.lines_to_text(lines, 100)
-            self.assertIn("HIST", text)
-            self.assertIn("p59", text)       # highest CPU first
-        tall = astop.render(snap, width=100, history=h, height=70, footer_extra=1)
-        short = astop.render(snap, width=100, history=h, height=45, footer_extra=1)
-        self.assertGreater(sum("p" in "".join(t for t, _ in ln) for ln in tall),
-                           sum("p" in "".join(t for t, _ in ln) for ln in short))
+        for _ in range(30):
+            h.add(snap)
+        return snap, h
+
+    def render(self, snap, h, w, rows, ascii_only=False):
+        lines = astop.render(snap, width=w, history=h, height=rows, footer_extra=1,
+                             ascii_only=ascii_only)
+        return lines, astop.lines_to_text(lines, w)
+
+    def test_sizes(self):
+        names = fixture_dirs()
+        self.assertTrue(names)
+        for name in names:
+            snap, h = self.snap(name)
+            for w, rows in self.SIZES:
+                with self.subTest(fixture=name, size=f"{w}x{rows}"):
+                    lines, text = self.render(snap, h, w, rows)
+                    # fits: every line exactly the width, one line left for the key line
+                    self.assertLessEqual(len(lines), rows - 1)
+                    for ln in lines:
+                        self.assertEqual(astop.seg_len(ln), w)
+                    for title in ("CPU", "Power", "Processes"):
+                        self.assertIn(title, text)
+                    self.assertTrue("ANE" in text and "GPU" in text)
+                    # the process table has rows, highest CPU first
+                    self.assertIn("process-79", text)
+                    shown = sum(1 for ln in text.splitlines() if "process-" in ln)
+                    self.assertGreaterEqual(shown, astop.MIN_PROC_ROWS)
+                    two = any(ln.count("╭") == 2 for ln in text.splitlines())
+                    self.assertEqual(two, w >= astop.TWO_COLUMNS)
+                    if (w, rows) == (200, 60):
+                        for title in ("Memory", "Sensors", "Network / Disk", "hist"):
+                            self.assertIn(title, text)
+                    if (w, rows) == (80, 24):
+                        self.assertNotIn("Sensors", text)     # condensed first
+
+    def test_taller_terminal_shows_more_processes(self):
+        snap, h = self.snap(fixture_dirs()[0])
+        count = lambda t: sum(1 for ln in t.splitlines() if "process-" in ln)  # noqa: E731
+        self.assertGreater(count(self.render(snap, h, 120, 60)[1]),
+                           count(self.render(snap, h, 120, 40)[1]))
+
+    def test_ascii(self):
+        snap, h = self.snap(fixture_dirs()[0])
+        for w, rows in self.SIZES:
+            _, text = self.render(snap, h, w, rows, ascii_only=True)
+            text.encode("ascii")
+
+    def test_ansi_and_no_color(self):
+        snap, h = self.snap(fixture_dirs()[0])
+        lines, _ = self.render(snap, h, 120, 40)
+        colour = astop.lines_to_ansi(lines, 120, color=True)
+        mono = astop.lines_to_ansi(lines, 120, color=False)
+        self.assertIn("\x1b[1;36m", colour)                  # bold cyan titles
+        self.assertNotRegex(mono, r"\x1b\[[0-9;]*3[0-7]m")   # no colour codes at all
+        strip = lambda s: re.sub(r"\x1b\[[0-9;]*m", "", s)    # noqa: E731
+        self.assertEqual(strip(colour), strip(mono))
+
+    def test_incremental_drawing_matches_full_render(self):
+        """draw() rewrites only changed spans; the screen must equal a full render."""
+
+        class FakeScreen:
+            def __init__(self, h, w):
+                self.h, self.w = h, w
+                self.erase()
+
+            def getmaxyx(self):
+                return self.h, self.w
+
+            def erase(self):
+                self.grid = [[" "] * self.w for _ in range(self.h)]
+
+            def move(self, y, x):
+                self.y, self.x = y, x
+
+            def clrtoeol(self):
+                for x in range(self.x, self.w):
+                    self.grid[self.y][x] = " "
+
+            def addstr(self, y, x, t, attr=0):
+                for i, ch in enumerate(t):
+                    if x + i < self.w:
+                        self.grid[y][x + i] = ch
+
+            def refresh(self):
+                pass
+
+            def text(self):
+                return "\n".join("".join(r).rstrip() for r in self.grid).rstrip()
+
+        names = fixture_dirs()
+        args = astop.parse_args([])
+        ui = {"cores": True, "interval": 1.0, "self": None}
+        scr = FakeScreen(40, 120)
+        h = astop.History()
+        frames = []
+        for i, name in enumerate(names * 2):
+            snap, *_ = snapshot_from_fixture(name)
+            snap["procs"] = astop.derive_procs(
+                {p: {"pid": p, "comm": f"process-{p}", "cpu": float((p * (i + 3)) % 97),
+                     "rss": 4096 * p, "user": "user", "kthread": False} for p in range(1, 40)},
+                [], "cpu", None)
+            h.add(snap)
+            astop.draw(scr, snap, args, None, ui, h)
+            frames.append(scr.text())
+            want = astop.lines_to_text(ui["frame"], 120).rstrip()
+            self.assertEqual(scr.text(), want)
+        self.assertGreater(len(set(frames)), 1)
+
+    def test_busy_ane_panel_stands_out(self):
+        snap, h = self.snap(fixture_dirs()[0])
+        snap["ane"] = {"state": "active", "dt_nodes": [], "clients": [], "devices": [
+            {"name": "npu@0", "busy_pct": 35.0, "jobs_per_s": 48.0, "busy_ns": 1, "jobs": 1,
+             "counters": {}, "runtime_status": "active", "wedged": 0}]}
+        lines, _ = self.render(snap, h, 120, 40)
+        styles = {st for ln in lines for t, st in ln if "ANE" in t}
+        self.assertIn("active", styles)
+        snap["ane"]["devices"][0]["busy_pct"] = 0.0
+        lines, _ = self.render(snap, h, 120, 40)
+        styles = {st for ln in lines for t, st in ln if "ANE" in t}
+        self.assertIn("dim", styles)
 
 
 class ScrubberTests(unittest.TestCase):
