@@ -16,6 +16,28 @@ Do not report bugs from these tools to Asahi Linux or Fedora; report them here.
 astop works on any Asahi kernel; the Neural Engine rows need the kernel-plus ANE driver, and the
 per-process GPU and ANE figures need drivers that print the standard `drm-engine-*` fdinfo keys.
 
+## Install
+
+Fedora Asahi Remix 44 (aarch64): the utilities are built in the
+[aquarat/apple-silicon-kernel-plus](https://copr.fedorainfracloud.org/coprs/aquarat/apple-silicon-kernel-plus/)
+COPR project. That project also carries an experimental kernel, Mesa and QEMU builds that
+replace Fedora's when the repository is enabled, so if you only want the utilities, limit the
+repository to them:
+
+```
+sudo dnf copr enable aquarat/apple-silicon-kernel-plus
+sudo dnf config-manager setopt copr:copr.fedorainfracloud.org:aquarat:apple-silicon-kernel-plus.includepkgs=astop
+sudo dnf install astop
+```
+
+Or install the package file alone (no repository, so no automatic updates): download
+`astop-<version>.noarch.rpm` from the project's
+[builds](https://copr.fedorainfracloud.org/coprs/aquarat/apple-silicon-kernel-plus/package/astop/)
+and run `sudo dnf install ./astop-<version>.noarch.rpm`.
+
+Without a package, astop is a single file: copy `astop/astop.py` anywhere and run it with
+`python3`.
+
 ## Licence
 
 GPL-2.0-only (see [LICENSE](LICENSE)). Every source file carries an

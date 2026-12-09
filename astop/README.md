@@ -144,10 +144,12 @@ python3 astop.py --once --color --width 120 --height 40   # the screen as ANSI t
 sudo python3 astop.py            # include other users' processes in the GPU/ANE columns
 ```
 
-To install it, copy the file: `sudo install -o root -g root -m 0755 astop.py /usr/local/bin/astop`
-(remove it with `sudo rm /usr/local/bin/astop`). It needs Python 3.9 or newer; Fedora Asahi
-Remix has it, with curses. It reads only sysfs and procfs and writes nothing, except
-`--record DIR` (below).
+To install it as a package (`/usr/bin/astop`) on Fedora Asahi Remix, see
+[Install](../README.md#install): the `astop` RPM is built in the
+`aquarat/apple-silicon-kernel-plus` COPR project. Or copy the file:
+`sudo install -o root -g root -m 0755 astop.py /usr/local/bin/astop` (remove it with
+`sudo rm /usr/local/bin/astop`). It needs Python 3.9 or newer; Fedora Asahi Remix has it, with
+curses. It reads only sysfs and procfs and writes nothing, except `--record DIR` (below).
 
 Keys: `q` quit, `+`/`-` refresh interval, `c`/`m`/`g`/`a`/`p` sort the process table by CPU,
 memory, GPU, ANE or PID, `k` show or hide the per-core gauges. The process table fills whatever
