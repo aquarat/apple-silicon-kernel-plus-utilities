@@ -1,0 +1,3 @@
+DRIVER=asahi
+OF_NAME=gpu
+OF_FULLNAME=/soc/gpu@406400000

@@ -1,0 +1,3 @@
+DRIVER=ane
+OF_NAME=npu
+OF_FULLNAME=/soc/npu@285c04000

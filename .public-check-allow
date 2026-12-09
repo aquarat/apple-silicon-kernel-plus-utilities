@@ -1,0 +1,4 @@
+# Device-tree properties in the recorded fixtures are NUL-separated strings
+# (model, compatible, status), not captured binaries.
+path:binary astop/tests/fixtures/*/sample*/proc/device-tree/*
+path:binary astop/tests/fixtures/*/sample*/proc/device-tree/**

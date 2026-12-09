@@ -1,0 +1,7 @@
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+  end0: 2446666164281 2132953994    3 59854    0     0          0   9448863 1351307242707 1469865115    0    0    0     0       0          0
+  wld0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+thunderbolt1: 262273352644 47739883    0    0    0     0          0         0 172604817771 86011032    0    0    0     0       0          0
+thunderbolt0: 9963520912 18653071    0    0    0     0          0         0 43874126263 22172951    0    0    0     0       0          0
+thunderbolt2: 28607537  111622    0    0    0     0          0         0 140148953  160677    0    0    0     0       0          0

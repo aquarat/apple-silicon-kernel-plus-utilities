@@ -1,0 +1,3 @@
+DRIVER=brcmfmac
+OF_NAME=wifi
+OF_FULLNAME=/soc/pcie@590000000/pci@0,0/wifi@0,0

@@ -1,0 +1,3 @@
+DRIVER=apple-drm
+OF_NAME=display-subsystem
+OF_FULLNAME=/soc/display-subsystem
